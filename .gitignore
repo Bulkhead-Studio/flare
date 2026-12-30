@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.private-patterns
+wrangler.jsonc
+dist/
+*.log
+.DS_Store

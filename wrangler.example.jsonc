@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flare",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-30",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "MCP_RESOURCE": "https://flare.example.workers.dev/mcp",
+    "WEBHOOK_ID_MODE": "event-id",
+    "REPLY_WEBHOOK_ALLOWLIST": ""
+  },
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "<YOUR_OAUTH_KV_ID>"
+    },
+    {
+      "binding": "FLARE_KV",
+      "id": "<YOUR_FLARE_KV_ID>"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Fire explicit signals and scoped ask/reply requests to a Flare MCP Events endpoint."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import secrets
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects are refused to protect the Bearer token",
+            headers,
+            fp,
+        )
+
+
+def load_env_file(path: pathlib.Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip()] = v.strip().strip('"').strip("'")
+    return values
+
+
+def resolve_credentials(config_path: pathlib.Path) -> tuple[str, str]:
+    """Read URL and token from the same source so an untrusted env var cannot redirect a file token."""
+    env_url = os.environ.get("FLARE_URL", "").strip()
+    env_tok = os.environ.get("FLARE_TOKEN", "").strip()
+    if env_url or env_tok:
+        if not (env_url and env_tok):
+            raise ValueError(
+                "Both FLARE_URL and FLARE_TOKEN must be set together in the environment "
+                "(mixing env URL with file token is refused)."
+            )
+        return env_url.rstrip("/"), env_tok
+
+    file_env = load_env_file(config_path)
+    return file_env.get("FLARE_URL", "").strip().rstrip("/"), file_env.get("FLARE_TOKEN", "").strip()
+
+
+def validate_endpoint_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme == "http" and is_loopback:
+        return raw_url
+    if parsed.scheme != "https" or not host:
+        raise ValueError("FLARE_URL must use https:// (http:// is allowed only on loopback).")
+    if parsed.username or parsed.password:
+        raise ValueError("FLARE_URL must not contain embedded credentials.")
+    return raw_url
+
+
+def http_json(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict[str, object] | None = None,
+    timeout: int = 15,
+) -> tuple[int, dict[str, object]]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "flare-cli/0.2.0",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    opener = urllib.request.build_opener(_NoRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        status = resp.status
+        body = resp.read().decode("utf-8")
+    parsed = json.loads(body)
+    if not isinstance(parsed, dict):
+        raise ValueError("server returned non-object JSON")
+    return status, parsed
+
+
+def cmd_prep() -> int:
+    print(
+        json.dumps(
+            {
+                "requestId": f"req_{secrets.token_urlsafe(18)}",
+                "replySecret": secrets.token_hex(32),
+            }
+        )
+    )
+    return 0
+
+
+def cmd_cancel(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="flare cancel")
+    parser.add_argument("request_id", help="Pending req_... ID to cancel.")
+    parser.add_argument("--json", action="store_true", help="Emit raw JSON response.")
+    parser.add_argument(
+        "--config",
+        default=str(pathlib.Path.home() / ".config" / "flare" / "env"),
+        help="Path to env file holding FLARE_URL and FLARE_TOKEN.",
+    )
+    args = parser.parse_args(argv)
+    try:
+        base_url, token = resolve_credentials(pathlib.Path(args.config))
+        if not base_url or not token:
+            raise ValueError(f"missing FLARE_URL or FLARE_TOKEN ({args.config})")
+        base_url = validate_endpoint_url(base_url)
+        _, data = http_json("DELETE", f"{base_url}/requests/{urllib.parse.quote(args.request_id)}", token)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"flare: HTTP {exc.code}: {detail or exc.reason}", file=sys.stderr)
+        return 1
+    except (ValueError, urllib.error.URLError) as exc:
+        print(f"flare: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, ValueError) else 1
+
+    if args.json:
+        print(json.dumps(data))
+    else:
+        print(f"cancelled {args.request_id} (deleted={data.get('deleted')})")
+    return 0
+
+
+def cmd_ask(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="flare ask")
+    parser.add_argument("message", nargs="?", help="Question text (or use --stdin for JSON payload).")
+    parser.add_argument("--stdin", action="store_true", help="Read full JSON payload from stdin (recommended for replyWebhook/replySecret).")
+    parser.add_argument("--wait", action="store_true", help="Poll /replies/:requestId until answered or --timeout expires.")
+    parser.add_argument("--timeout", type=int, default=300, help="Wait timeout in seconds (default: 300).")
+    parser.add_argument("--poll", type=float, default=3.0, help="Poll interval in seconds (default: 3).")
+    parser.add_argument("--ttl", type=int, default=3600, help="Pending request TTL in seconds (60..86400, default: 3600).")
+    parser.add_argument("-t", "--title", help="Optional short headline.")
+    parser.add_argument("-c", "--channel", default="default", help="Channel name (default: default).")
+    parser.add_argument("-s", "--source", default=socket.gethostname(), help="Origin label.")
+    parser.add_argument("-u", "--url", help="Optional https:// deep link.")
+    parser.add_argument("--json", action="store_true", help="Emit raw JSON response.")
+    parser.add_argument(
+        "--config",
+        default=str(pathlib.Path.home() / ".config" / "flare" / "env"),
+        help="Path to env file holding FLARE_URL and FLARE_TOKEN.",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        base_url, token = resolve_credentials(pathlib.Path(args.config))
+        if not base_url or not token:
+            raise ValueError(f"missing FLARE_URL or FLARE_TOKEN ({args.config})")
+        base_url = validate_endpoint_url(base_url)
+
+        if args.stdin:
+            raw = sys.stdin.read().strip()
+            if not raw:
+                raise ValueError("expected JSON payload on stdin")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or not payload.get("message"):
+                raise ValueError("stdin JSON must be an object with non-empty 'message'")
+            payload.setdefault("channel", args.channel)
+            payload.setdefault("source", args.source)
+            payload.setdefault("ttlSeconds", args.ttl)
+        else:
+            msg = args.message
+            if not msg or msg == "-":
+                if sys.stdin.isatty():
+                    raise ValueError("message required (pass argument, pipe stdin, or use --stdin JSON)")
+                msg = sys.stdin.read().strip()
+            if not msg:
+                raise ValueError("message must be non-empty")
+            payload = {
+                "message": msg,
+                "channel": args.channel,
+                "source": args.source,
+                "ttlSeconds": args.ttl,
+            }
+            if args.title:
+                payload["title"] = args.title
+            if args.url:
+                payload["url"] = args.url
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"flare: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        _, data = http_json("POST", f"{base_url}/ask", token, payload)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"flare: HTTP {exc.code}: {detail or exc.reason}", file=sys.stderr)
+        return 1
+    except (ValueError, urllib.error.URLError) as exc:
+        print(f"flare: {exc}", file=sys.stderr)
+        return 1
+
+    if not data.get("ok") or not data.get("requestId") or not data.get("eventId"):
+        print(f"flare: unexpected server response: {json.dumps(data)[:200]}", file=sys.stderr)
+        return 1
+
+    if not args.wait:
+        if args.json:
+            print(json.dumps(data))
+        else:
+            print(
+                f"asked {data['requestId']} ({data['eventId']}) [#{data.get('channel')}] "
+                f"-> delivered {data.get('delivered')}/{data.get('matchedSubscriptions')}"
+            )
+        return 0
+
+    request_id = str(data["requestId"])
+    deadline = time.monotonic() + max(5, args.timeout)
+    interval = max(1.0, args.poll)
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        try:
+            status, reply_data = http_json(
+                "GET", f"{base_url}/replies/{urllib.parse.quote(request_id)}", token
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                print(f"flare: request {request_id} expired or cancelled", file=sys.stderr)
+                return 1
+            continue
+        except (ValueError, urllib.error.URLError):
+            continue
+
+        if status == 200 and reply_data.get("status") == "replied":
+            reply = reply_data.get("reply")
+            if args.json:
+                print(json.dumps(reply_data))
+                return 0
+            answer = reply.get("answer", "") if isinstance(reply, dict) else ""
+            print(f"<untrusted-assistant-reply requestId=\"{request_id}\">\n{answer}\n</untrusted-assistant-reply>")
+            return 0
+
+    print(f"flare: timed out after {args.timeout}s waiting for reply to {request_id}", file=sys.stderr)
+    return 124
+
+
+def cmd_emit(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="flare",
+        description="Emit an explicit agent.signal MCP event to your assistant via Flare.",
+    )
+    parser.add_argument("message", nargs="?", help="Message text (reads stdin if '-' or omitted).")
+    parser.add_argument("-t", "--title", help="Optional short headline.")
+    parser.add_argument("-c", "--channel", default="default", help="Channel name (default: default).")
+    parser.add_argument("-s", "--source", default=socket.gethostname(), help="Origin label (default: hostname).")
+    parser.add_argument("-u", "--url", help="Optional deep link (must be https://).")
+    parser.add_argument("--json", action="store_true", help="Emit raw JSON response.")
+    parser.add_argument(
+        "--config",
+        default=str(pathlib.Path.home() / ".config" / "flare" / "env"),
+        help="Path to env file holding FLARE_URL and FLARE_TOKEN (default: ~/.config/flare/env).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        base_url, token = resolve_credentials(pathlib.Path(args.config))
+        if not base_url or not token:
+            print(
+                f"flare: missing FLARE_URL or FLARE_TOKEN (set both env vars or configure {args.config})",
+                file=sys.stderr,
+            )
+            return 2
+        base_url = validate_endpoint_url(base_url)
+    except ValueError as exc:
+        print(f"flare: {exc}", file=sys.stderr)
+        return 2
+
+    message = args.message
+    if message is None or message == "-":
+        if sys.stdin.isatty():
+            print("flare: message required (pass as argument or pipe via stdin)", file=sys.stderr)
+            return 2
+        message = sys.stdin.read().strip()
+
+    if not message:
+        print("flare: message must be non-empty", file=sys.stderr)
+        return 2
+
+    payload: dict[str, object] = {
+        "message": message,
+        "channel": args.channel,
+        "source": args.source,
+    }
+    if args.title:
+        payload["title"] = args.title
+    if args.url:
+        payload["url"] = args.url
+
+    try:
+        _, data = http_json("POST", f"{base_url}/emit", token, payload)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        print(f"flare: HTTP {exc.code}: {detail or exc.reason}", file=sys.stderr)
+        return 1
+    except (ValueError, urllib.error.URLError) as exc:
+        print(f"flare: {exc}", file=sys.stderr)
+        return 1
+
+    if not data.get("ok") or not data.get("eventId"):
+        print(f"flare: unexpected server response: {json.dumps(data)[:200]}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(data))
+        return 0
+
+    print(
+        f"fired {data['eventId']} [#{data.get('channel')}] "
+        f"-> delivered {data.get('delivered')}/{data.get('matchedSubscriptions')}"
+    )
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv:
+        if argv[0] == "prep":
+            return cmd_prep()
+        if argv[0] == "ask":
+            return cmd_ask(argv[1:])
+        if argv[0] == "cancel":
+            return cmd_cancel(argv[1:])
+    return cmd_emit(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

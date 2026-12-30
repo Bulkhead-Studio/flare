@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="flare-title flare-desc">
+  <title id="flare-title">Flare</title>
+  <desc id="flare-desc">Flare — Explicit Agent to Assistant push over MCP Events (SEP-3415 and ChatGPT dialect).</desc>
+  <defs>
+    <radialGradient id="surface" cx="28%" cy="32%" r="88%">
+      <stop offset="0%" stop-color="#171b24"/>
+      <stop offset="55%" stop-color="#0e1017"/>
+      <stop offset="100%" stop-color="#08090d"/>
+    </radialGradient>
+    <radialGradient id="aura" cx="80%" cy="50%" r="34%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.28"/>
+      <stop offset="52%" stop-color="#f97316" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fff8eb"/>
+      <stop offset="55%" stop-color="#fdba74"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Unified 1280x320 Bulkhead Studio card frame (dark + light theme safe) -->
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="18" fill="url(#surface)" stroke="#252a35" stroke-width="1"/>
+  <rect x="1" y="1" width="1278" height="318" rx="17.5" fill="url(#aura)"/>
+
+  <!-- Left: display wordmark + whisper subtitle -->
+  <g transform="translate(96 0)">
+    <text x="-3" y="170" fill="#f2ede4" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="88" font-weight="700" letter-spacing="-3.2">Flare</text>
+    <text x="1" y="218" fill="#8b877f" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="22" font-weight="400" letter-spacing="0.1">Explicit MCP Events. Zero chatter.</text>
+  </g>
+
+  <!-- Right: crisp geometric signal-flare star mark -->
+  <g transform="translate(1030 156)">
+    <!-- Subtle compass / signal ring -->
+    <circle cx="0" cy="0" r="88" fill="none" stroke="#f2ede4" stroke-opacity="0.12" stroke-width="1.5" stroke-dasharray="6 8"/>
+    <!-- 4 diagonal secondary rays -->
+    <polygon points="0,-54 11,-11 54,0 11,11 0,54 -11,11 -54,0 -11,-11" transform="rotate(45)" fill="#fb923c" fill-opacity="0.72"/>
+    <!-- 4 cardinal primary flare rays -->
+    <polygon points="0,-84 14,-14 84,0 14,14 0,84 -14,14 -84,0 -14,-14" fill="url(#core-glow)"/>
+    <!-- Glowing flare core -->
+    <circle cx="0" cy="0" r="20" fill="#fff8eb"/>
+    <!-- Subtle descending spark tail -->
+    <path d="M0 90 L0 116" stroke="#f97316" stroke-width="3" stroke-linecap="round" stroke-opacity="0.55"/>
+  </g>
+</svg>
