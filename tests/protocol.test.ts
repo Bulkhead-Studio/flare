@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
+import { promisify } from "node:util";
 import { FlareProtocol } from "../src/protocol.ts";
+
+const execFileAsync = promisify(execFile);
 import { KvFlareStore, MemoryFlareStore } from "../src/store.ts";
 import {
 	hmacSha256Hex,
@@ -457,24 +460,20 @@ test("bin/flare refuses 302 redirects and refuses mixing env FLARE_URL with file
 	const port = typeof addr === "object" && addr ? addr.port : 0;
 
 	try {
-		assert.throws(() => {
-			execFileSync("python3", ["bin/flare", "hello"], {
+		await assert.rejects(() =>
+			execFileAsync("python3", ["bin/flare", "hello"], {
 				env: { ...process.env, FLARE_URL: `http://127.0.0.1:${port}`, FLARE_TOKEN: "dummy-tok" },
-				stdio: "pipe",
-			});
-		});
+			}),
+		);
 		// Mixed source (env FLARE_URL without env FLARE_TOKEN) must fail with exit 2
-		assert.throws(() => {
-			execFileSync("python3", ["bin/flare", "hello"], {
+		await assert.rejects(() =>
+			execFileAsync("python3", ["bin/flare", "hello"], {
 				env: { PATH: process.env.PATH ?? "", FLARE_URL: "https://evil.example" },
-				stdio: "pipe",
-			});
-		});
+			}),
+		);
 		// Prep helper emits valid requestId + 64-hex replySecret
-		const prep = JSON.parse(execFileSync("python3", ["bin/flare", "prep"], { encoding: "utf8" })) as {
-			requestId: string;
-			replySecret: string;
-		};
+		const { stdout } = await execFileAsync("python3", ["bin/flare", "prep"]);
+		const prep = JSON.parse(stdout) as { requestId: string; replySecret: string };
 		assert.match(prep.requestId, /^req_[A-Za-z0-9_-]{8,64}$/);
 		assert.match(prep.replySecret, /^[0-9a-f]{64}$/);
 	} finally {
