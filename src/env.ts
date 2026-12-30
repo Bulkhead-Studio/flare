@@ -20,6 +20,7 @@ export interface Env {
 	GOOGLE_CLIENT_SECRET: string;
 	COOKIE_ENCRYPTION_KEY: string;
 	EMIT_TOKEN: string;
+	TRIGGER_MAP?: string;
 }
 
 declare global {

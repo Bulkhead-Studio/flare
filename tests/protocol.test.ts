@@ -4,7 +4,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import { promisify } from "node:util";
-import { FlareProtocol } from "../src/protocol.ts";
+import { FlareProtocol, parseTriggerMap } from "../src/protocol.ts";
 
 const execFileAsync = promisify(execFile);
 import { KvFlareStore, MemoryFlareStore } from "../src/store.ts";
@@ -597,4 +597,115 @@ test("askSignal + flare_reply delivers HMAC-signed callback once, enforces allow
 		arguments: { requestId: asked2.requestId, answer: "too late" },
 	});
 	assert.equal(afterCancel.result?.isError, true);
+});
+
+test("flare_request stays hidden when unconfigured and strictly enforces action/param allowlists + HMAC", async () => {
+	// Unconfigured: flare_request must not appear in tools/list
+	const plain = new FlareProtocol({ store: new MemoryFlareStore() });
+	const plainList = await rpc(plain, "tools/list");
+	const plainNames = (plainList.result?.tools as Array<{ name: string }>).map((t) => t.name);
+	assert.ok(!plainNames.includes("flare_request"));
+
+	const triggerSecret = randomBytes(32).toString("hex");
+	const hits: Array<{ sig: string; body: string }> = [];
+	const mockFetch: typeof fetch = async (_u, init) => {
+		hits.push({
+			sig: new Headers(init?.headers).get("x-flare-signature") ?? "",
+			body: String(init?.body ?? ""),
+		});
+		return new Response(null, { status: 200 });
+	};
+
+	const triggers = parseTriggerMap(
+		JSON.stringify({
+			snapshot_refresh: {
+				webhookUrl: "https://relay.example.com/v1/hooks/ep/task/tok",
+				secret: triggerSecret,
+				description: "Request a dry-run snapshot refresh proposal",
+				allowedParams: {
+					month: "^\\d{4}-\\d{2}$",
+					sources: ["alpha", "beta"],
+					dryRun: "boolean",
+				},
+			},
+		}),
+	);
+	const proto = new FlareProtocol({
+		store: new MemoryFlareStore(),
+		replyWebhookAllowlist: "example.com",
+		triggers,
+		fetchFn: mockFetch,
+	});
+
+	// Advertised in tools/list without exposing webhookUrl or secret
+	const list = await rpc(proto, "tools/list");
+	const listJson = JSON.stringify(list);
+	assert.ok(listJson.includes("flare_request"));
+	assert.ok(!listJson.includes("relay.example.com"));
+	assert.ok(!listJson.includes(triggerSecret));
+
+	// Reject unknown action, disallowed source enum, invalid regex, unknown param key, oversized reason
+	assert.equal(
+		(await rpc(proto, "tools/call", { name: "flare_request", arguments: { action: "exec_shell" } })).error?.code,
+		-32602,
+	);
+	assert.equal(
+		(
+			await rpc(proto, "tools/call", {
+				name: "flare_request",
+				arguments: { action: "snapshot_refresh", params: { sources: ["gamma"] } },
+			})
+		).error?.code,
+		-32602,
+	);
+	assert.equal(
+		(
+			await rpc(proto, "tools/call", {
+				name: "flare_request",
+				arguments: { action: "snapshot_refresh", params: { month: "bad" } },
+			})
+		).error?.code,
+		-32602,
+	);
+	assert.equal(
+		(
+			await rpc(proto, "tools/call", {
+				name: "flare_request",
+				arguments: { action: "snapshot_refresh", params: { extra: "nope" } },
+			})
+		).error?.code,
+		-32602,
+	);
+	assert.equal(
+		(
+			await rpc(proto, "tools/call", {
+				name: "flare_request",
+				arguments: { action: "snapshot_refresh", reason: "x".repeat(201) },
+			})
+		).error?.code,
+		-32602,
+	);
+
+	// Valid request delivers HMAC-signed JSON and does not leak secret/URL in response
+	const ok = await rpc(proto, "tools/call", {
+		name: "flare_request",
+		arguments: {
+			action: "snapshot_refresh",
+			params: { month: "2026-12", sources: ["alpha", "alpha"], dryRun: true },
+			reason: "Monthly review check",
+		},
+	});
+	assert.equal(ok.result?.isError, false);
+	const okText = ((ok.result?.content as Array<{ text: string }>)[0]).text;
+	assert.ok(!okText.includes("relay.example.com"));
+	assert.ok(!okText.includes(triggerSecret));
+	assert.equal(hits.length, 1);
+
+	const expectedHex = createHmac("sha256", Buffer.from(triggerSecret, "utf8"))
+		.update(hits[0].body)
+		.digest("hex");
+	assert.equal(hits[0].sig, `sha256=${expectedHex}`);
+	const delivered = JSON.parse(hits[0].body) as { action: string; params: { sources: string[] } };
+	assert.equal(delivered.action, "snapshot_refresh");
+	assert.deepEqual(delivered.params.sources, ["alpha"]);
 });

@@ -28,11 +28,66 @@ export const PROTOCOL_VERSION = "2026-07-28";
 export const MAX_DELIVERY_BYTES = 256 * 1024;
 export const MAX_MESSAGE_BYTES = 8 * 1024;
 export const MAX_ANSWER_BYTES = 64 * 1024;
+export const MAX_REASON_CHARS = 200;
 export const DEFAULT_ASK_TTL_SEC = 3600;
 export const MAX_ASK_TTL_SEC = 24 * 3600;
 export const MIN_ASK_TTL_SEC = 60;
 export const DEFAULT_TTL_MS = 60 * 60_000;
 const REQUEST_ID_RE = /^req_[A-Za-z0-9_-]{8,64}$/;
+
+/** Param validation rule inside a server-configured trigger: regex string, string[] enum, or "boolean". */
+export type TriggerParamRule = string | string[];
+
+export interface TriggerConfig {
+	webhookUrl: string;
+	secret: string;
+	description?: string;
+	allowedParams?: Record<string, TriggerParamRule>;
+}
+
+export function parseTriggerMap(raw?: string): Record<string, TriggerConfig> {
+	if (!raw || raw.trim() === "") return {};
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+		const out: Record<string, TriggerConfig> = {};
+		for (const [action, cfg] of Object.entries(parsed as Record<string, unknown>)) {
+			if (!/^[a-z0-9][a-z0-9_.-]{1,63}$/.test(action)) continue;
+			if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) continue;
+			const rec = cfg as Record<string, unknown>;
+			if (
+				typeof rec.webhookUrl !== "string" ||
+				typeof rec.secret !== "string" ||
+				rec.secret.length < 16
+			) {
+				continue;
+			}
+			const allowedParams: Record<string, TriggerParamRule> = {};
+			if (
+				typeof rec.allowedParams === "object" &&
+				rec.allowedParams !== null &&
+				!Array.isArray(rec.allowedParams)
+			) {
+				for (const [k, rule] of Object.entries(rec.allowedParams as Record<string, unknown>)) {
+					if (typeof rule === "string") {
+						allowedParams[k] = rule;
+					} else if (Array.isArray(rule) && rule.every((v) => typeof v === "string")) {
+						allowedParams[k] = rule as string[];
+					}
+				}
+			}
+			out[action] = {
+				webhookUrl: rec.webhookUrl,
+				secret: rec.secret,
+				...(typeof rec.description === "string" ? { description: rec.description } : {}),
+				...(Object.keys(allowedParams).length > 0 ? { allowedParams } : {}),
+			};
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
 export const MAX_TTL_MS = 24 * 60 * 60_000;
 export const MIN_TTL_MS = 60_000;
 export const ROTATION_GRACE_MS = 5 * 60_000;
@@ -100,6 +155,7 @@ export interface FlareHandlerOptions {
 	iconUrl?: string;
 	webhookIdMode?: WebhookIdMode;
 	replyWebhookAllowlist?: string;
+	triggers?: Record<string, TriggerConfig>;
 	allowLoopbackCallbacks?: boolean;
 	fetchFn?: typeof fetch;
 	now?: () => number;
@@ -329,6 +385,7 @@ export class FlareProtocol {
 	private readonly iconUrl?: string;
 	private readonly webhookIdMode: WebhookIdMode;
 	private readonly replyWebhookAllowlist?: string;
+	private readonly triggers: Record<string, TriggerConfig>;
 	private readonly allowLoopback: boolean;
 	private readonly fetchFn: typeof fetch;
 	private readonly now: () => number;
@@ -340,6 +397,7 @@ export class FlareProtocol {
 		this.iconUrl = options.iconUrl;
 		this.webhookIdMode = options.webhookIdMode ?? "event-id";
 		this.replyWebhookAllowlist = options.replyWebhookAllowlist;
+		this.triggers = options.triggers ?? {};
 		this.allowLoopback = options.allowLoopbackCallbacks ?? false;
 		// Wrap global fetch so workerd never sees a non-global `this` (`Illegal invocation`).
 		this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
@@ -534,7 +592,7 @@ export class FlareProtocol {
 			}
 
 			case "tools/list":
-				return { resultType: "complete", tools: TOOLS };
+				return { resultType: "complete", tools: this.listTools() };
 
 			case "tools/call":
 				return this.handleToolCall(params, principal);
@@ -668,7 +726,176 @@ export class FlareProtocol {
 			};
 		}
 
+		if (toolName === "flare_request") {
+			return this.handleFlareRequest(args, principal);
+		}
+
 		throw new RpcError(RPC_METHOD_NOT_FOUND, `Unknown tool: ${String(toolName)}`);
+	}
+
+	private listTools() {
+		const actionNames = Object.keys(this.triggers);
+		if (actionNames.length === 0) return TOOLS;
+		const descriptions = actionNames
+			.map((name) =>
+				this.triggers[name].description ? `${name}: ${this.triggers[name].description}` : name,
+			)
+			.join("; ");
+		return [
+			...TOOLS,
+			{
+				name: "flare_request",
+				description: `Request a server-allowlisted workflow (${descriptions}). This only initiates an approval proposal—it never authorizes or executes privileged operations directly.`,
+				inputSchema: {
+					type: "object",
+					additionalProperties: false,
+					required: ["action"],
+					properties: {
+						action: {
+							type: "string",
+							enum: actionNames,
+							description: "Allowlisted action name configured on this Flare server.",
+						},
+						params: {
+							type: "object",
+							additionalProperties: true,
+							description: "Strict schema-validated parameters allowed for the chosen action.",
+						},
+						reason: {
+							type: "string",
+							maxLength: MAX_REASON_CHARS,
+							description: "Optional short display note (<= 200 chars; untrusted text only).",
+						},
+					},
+				},
+				annotations: {
+					title: "Request Allowlisted Action",
+					readOnlyHint: false,
+					destructiveHint: false,
+					idempotentHint: false,
+					openWorldHint: false,
+				},
+			},
+		];
+	}
+
+	private async handleFlareRequest(
+		args: Record<string, unknown>,
+		principal: string | null,
+	): Promise<Record<string, unknown>> {
+		if (!principal) {
+			throw new RpcError(RPC_FORBIDDEN, "flare_request requires an authenticated principal");
+		}
+		const action = typeof args.action === "string" ? args.action.trim() : "";
+		const trigger = Object.hasOwn(this.triggers, action) ? this.triggers[action] : undefined;
+		if (!trigger) {
+			throw new RpcError(RPC_INVALID_PARAMS, `Unknown or disallowed action: ${action || "(empty)"}`);
+		}
+
+		let reason: string | undefined;
+		if (args.reason !== undefined && args.reason !== null) {
+			if (typeof args.reason !== "string" || args.reason.length > MAX_REASON_CHARS) {
+				throw new RpcError(RPC_INVALID_PARAMS, `reason must be a string <= ${MAX_REASON_CHARS} chars`);
+			}
+			if (args.reason.trim()) reason = args.reason.trim();
+		}
+
+		const validatedParams: Record<string, unknown> = {};
+		const rawParams = args.params;
+		if (rawParams !== undefined && rawParams !== null) {
+			if (!isRecord(rawParams)) {
+				throw new RpcError(RPC_INVALID_PARAMS, "params must be an object");
+			}
+			const rules = trigger.allowedParams ?? {};
+			for (const [key, val] of Object.entries(rawParams)) {
+				if (val === undefined || val === null) continue;
+				if (!Object.hasOwn(rules, key)) {
+					throw new RpcError(RPC_INVALID_PARAMS, `Disallowed parameter '${key}' for action '${action}'`);
+				}
+				const rule = rules[key];
+				if (Array.isArray(rule)) {
+					const allowedSet = new Set(rule);
+					if (
+						!Array.isArray(val) ||
+						val.length === 0 ||
+						!val.every((item): item is string => typeof item === "string" && allowedSet.has(item))
+					) {
+						throw new RpcError(
+							RPC_INVALID_PARAMS,
+							`Parameter '${key}' must be a non-empty subset of [${rule.join(", ")}]`,
+						);
+					}
+					validatedParams[key] = Array.from(new Set(val));
+				} else if (rule === "boolean") {
+					if (typeof val !== "boolean") {
+						throw new RpcError(RPC_INVALID_PARAMS, `Parameter '${key}' must be a boolean`);
+					}
+					validatedParams[key] = val;
+				} else {
+					if (typeof val !== "string" || !new RegExp(rule).test(val)) {
+						throw new RpcError(RPC_INVALID_PARAMS, `Parameter '${key}' failed validation`);
+					}
+					validatedParams[key] = val;
+				}
+			}
+		}
+
+		const checked = validateReplyWebhookUrl(trigger.webhookUrl, this.replyWebhookAllowlist, {
+			allowLoopback: this.allowLoopback,
+		});
+		if (!checked.url) {
+			throw new RpcError(RPC_FORBIDDEN, "Configured trigger webhook failed allowlist verification");
+		}
+
+		const triggerId = randomUrlSafeId("trg_", 15);
+		const requestedAt = new Date(this.now()).toISOString();
+		const body = JSON.stringify({
+			triggerId,
+			action,
+			params: validatedParams,
+			...(reason ? { reason } : {}),
+			requestedAt,
+		});
+		const sigHex = await hmacSha256Hex(trigger.secret, body);
+
+		let delivered = false;
+		try {
+			const resp = await this.fetchFn(checked.url.href, {
+				method: "POST",
+				redirect: "manual",
+				signal: AbortSignal.timeout(10_000),
+				headers: {
+					"Content-Type": "application/json",
+					"X-Flare-Signature": `sha256=${sigHex}`,
+				},
+				body,
+			});
+			delivered = resp.ok;
+		} catch (err) {
+			const errName = err instanceof Error ? err.name : "Error";
+			const category = classifyFetchError(err);
+			console.error(JSON.stringify({ stage: "handleFlareRequest", errName, category }));
+		}
+
+		return {
+			resultType: "complete",
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						ok: delivered,
+						triggerId,
+						action,
+						params: validatedParams,
+						requestedAt,
+						note: delivered
+							? "Request forwarded. Wait for the local host's approval signal; forwarding is NOT execution or approval."
+							: "Failed to forward request to trigger endpoint.",
+					}),
+				},
+			],
+			isError: !delivered,
+		};
 	}
 
 	private async handleEventsPoll(params: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -37,6 +37,7 @@ A ship doesn't fire signal flares on every turn of the rudder—it fires one onl
   - `flare_recent` — read recent signals (read-only; optional `channel`, `limit`).
   - `flare_status` — active subscription count and recent signal summary (read-only; never exposes callback URLs or secrets).
   - `flare_reply` — send one reply (`<= 64 KiB`) back to an explicit pending `requestId` opened by `POST /ask` (`destructiveHint: false`; single-use; never reveals callback URLs or secrets).
+  - `flare_request` *(optional, enabled only when `TRIGGER_MAP` secret is set)* — invoke a server-allowlisted action enum with strict parameter validation (forwards an HMAC-signed JSON payload to a configured webhook without exposing URL or secret; proposals only, never pre-authorization).
 - **Explicit Emit & Ask API (`Authorization: Bearer $EMIT_TOKEN`):**
   - `POST /emit` → appends to bounded KV ring buffer and delivers signed Standard Webhooks POSTs to all live matching subscriptions.
   - `POST /ask` → registers a pending `requestId` (optional HMAC-signed async `replyWebhook` constrained by `REPLY_WEBHOOK_ALLOWLIST`) and emits `agent.signal` with `replyExpected: true`.

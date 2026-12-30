@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import type { Env, Props, WebhookIdMode } from "./env";
 import { GoogleHandler } from "./google-handler";
-import { FlareProtocol } from "./protocol";
+import { FlareProtocol, parseTriggerMap } from "./protocol";
 import { KvFlareStore } from "./store";
 
 async function handleMcpRequest(
@@ -33,6 +33,7 @@ async function handleMcpRequest(
 		iconUrl: new URL("/icon.png", request.url).href,
 		webhookIdMode,
 		replyWebhookAllowlist: workerEnv.REPLY_WEBHOOK_ALLOWLIST,
+		triggers: parseTriggerMap(workerEnv.TRIGGER_MAP),
 		waitUntil: (p) => ctx.waitUntil(p),
 	});
 

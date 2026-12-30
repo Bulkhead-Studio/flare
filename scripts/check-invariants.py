@@ -79,9 +79,9 @@ def check_repo(root: pathlib.Path) -> list[str]:
             errors.append("R07_SCOPED_REPLY: /mcp tools must never carry destructiveHint: true")
         if '"io.modelcontextprotocol/events"' not in ptext or "events: { listChanged: false }" not in ptext:
             errors.append("R07_SCOPED_REPLY: must advertise both SEP-3415 and top-level ChatGPT events capability")
-        # Ensure only the 3 approved tool names exist in TOOLS
+        # Ensure only the 4 approved tool names exist in TOOLS / listTools
         declared_tools = set(re.findall(r'name:\s*"(flare_[a-z_]+)"', ptext))
-        unexpected = declared_tools - {"flare_recent", "flare_status", "flare_reply"}
+        unexpected = declared_tools - {"flare_recent", "flare_status", "flare_reply", "flare_request"}
         if unexpected:
             errors.append(f"R07_SCOPED_REPLY: unexpected MCP tools declared: {sorted(unexpected)}")
 
